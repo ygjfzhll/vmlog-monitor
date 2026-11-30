@@ -98,6 +98,11 @@
     .check input { width:auto; }
     .rule, .alert { border-top:1px solid var(--line); padding:12px 0; }
     .meta { color:var(--muted); font-size:13px; line-height:1.5; }
+    #container-picker { position:relative; }
+    #container-picker label.imported { color:#98a2b3; }
+    #container-picker label.imported input { accent-color:#98a2b3; pointer-events:none; }
+    #scope-preview { clear:both; overflow-wrap:anywhere; word-break:break-word; max-height:88px; overflow:auto; margin-top:8px; }
+
     .state { display:inline-block; border-radius:99px; padding:2px 8px; background:#e8f5e9; color:#1b5e20; font-size:12px; }
     .state.paused, .state.reconnecting { background:#fff4e5; color:#8a4b08; }
     .state.stopped { background:#eef2f5; color:#52606d; }
@@ -1045,13 +1050,29 @@ $("find-containers").onclick = async () => {
     return;
   }
   $("import-containers").onclick = () => {
-    const picked = [...$("container-picker").querySelectorAll("input:checked")].map(item => item.value);
-    const merged = [...new Set(lines($("containers").value).concat(picked))];
-    $("containers").value = merged.join("\n");
+    const count = applyPickedContainers();
+    $("form-error").textContent = count ? ("已导入 " + count + " 个容器，列表里已有，不用再导一次。刷新页面后颜色恢复。") : "请先勾选要导入的容器。";
   };
 };
+function applyPickedContainers() {
+  const boxes = [...($("container-picker").querySelectorAll("input:checked") || [])].filter(item => item.value && !item.disabled);
+  if (!boxes.length) return 0;
+  const picked = boxes.map(item => item.value);
+  const merged = [...new Set(lines($("containers").value).concat(picked))];
+  $("containers").value = merged.join("\n");
+  boxes.forEach(item => {
+    item.disabled = true;
+    const label = item.closest("label");
+    if (label) label.classList.add("imported");
+  });
+  scopePreview();
+  return picked.length;
+}
 $("save").onclick = async () => {
-  $("form-error").textContent = "";
+  $("form-error").textContent = "正在保存…";
+  $("save").disabled = true;
+  try {
+  applyPickedContainers();
   const payload = {
     name: $("name").value.trim(),
     source_id: $("source-id").value,
@@ -1075,13 +1096,18 @@ $("save").onclick = async () => {
   if (!response.ok) { $("form-error").textContent = result.error || "保存失败"; return; }
   $("editor").classList.add("hidden");
   refresh();
+  } catch (error) {
+    $("form-error").textContent = "保存失败：" + error.message;
+  } finally {
+    $("save").disabled = false;
+  }
 };
 $("test").onclick = async () => {
   $("form-error").textContent = "";
   const response = await fetch("/api/test", {
     method:"POST",
     headers: { "Content-Type":"application/json" },
-    body: JSON.stringify({ webhook: ((hookCache.find(item => item.id === $("webhook-id").value) || {}).hook_url || "") })
+    body: JSON.stringify({ webhook: ((hookCache.find(item => item.id === $("webhook-id").value) || {}).hook_url || ""), keywords: lines($("keywords").value) })
   });
   const result = await response.json();
   $("form-error").textContent = response.ok ? "测试消息已发送" : (result.error || "发送失败");

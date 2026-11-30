@@ -1323,6 +1323,8 @@ class Monitor:
             parsed = {}
         code = parsed.get("code", parsed.get("StatusCode"))
         if code not in (0, None):
+            if code == 19024 or "Key Words Not Found" in raw:
+                raise RuntimeError("飞书机器人开启了关键词校验，消息里没有它要求的关键词")
             raise RuntimeError(f"飞书发送失败: {raw[:300]}")
         return parsed
 
@@ -1916,7 +1918,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/test":
                 payload = self._read_json()
-                self.monitor.send_feishu("【日志监控】这是一条测试消息。页面和飞书群已经连通。", payload.get("webhook"))
+                words = payload.get("keywords") or []
+                if isinstance(words, str):
+                    words = [item.strip() for item in words.replace("，", ",").split(",") if item.strip()]
+                keyword_line = "、".join(str(item) for item in words) or "测试"
+                self.monitor.send_feishu(
+                    "【日志告警】\n这是一条测试消息。\n命中关键字：" + keyword_line + "\n日志：页面和飞书群已经连通。",
+                    payload.get("webhook"),
+                )
                 self._send_json({"ok": True})
                 return
             if path == "/api/webhooks":
