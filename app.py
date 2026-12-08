@@ -1659,17 +1659,12 @@ class TailWorker(threading.Thread):
         del self.seen[:-1000]
         self._note_match(container)
         now = time.time()
-        sample = " ".join(message.split())[:180]
-        bucket = self.buckets.setdefault(keyword + "\n" + scope, {"count": 0, "last_sent": 0, "samples": []})
+        bucket = self.buckets.setdefault(keyword + "\n" + scope, {"count": 0, "last_sent": 0})
         bucket["count"] += 1
-        if sample and sample not in bucket["samples"] and len(bucket["samples"]) < 3:
-            bucket["samples"].append(sample)
         if bucket["last_sent"] and now - bucket["last_sent"] < self.rule["cooldown_sec"]:
             return
         count = bucket["count"]
-        samples = list(bucket["samples"]) or [sample]
         bucket["count"] = 0
-        bucket["samples"] = []
         bucket["last_sent"] = now
         ns_text = "、".join(namespace_list(self.rule.get("namespace")))
         if self.rule.get("deploy_mode") == "host":
@@ -1688,7 +1683,6 @@ class TailWorker(threading.Thread):
                 f"日志：{brief_log(message)}"
             )
         else:
-            listed = "\n".join(f"{index}. {item}" for index, item in enumerate(samples, 1))
             text = (
                 "【日志汇总】\n"
                 f"项目名称：{self.rule['name']}\n"
@@ -1696,7 +1690,7 @@ class TailWorker(threading.Thread):
                 f"约 {self.rule['cooldown_sec']} 秒内共 {count} 次，已合并成一条。\n"
                 f"位置：{place}\n"
                 f"时间：{when}\n"
-                f"样本：\n{listed}"
+                f"日志：{brief_log(message)}"
             )
         self._emit(text, keyword, message, container, pod, when, count, log_namespace)
 
