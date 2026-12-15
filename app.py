@@ -404,11 +404,13 @@ class Store:
                         body TEXT NULL,
                         rule_id VARCHAR(32) NOT NULL DEFAULT '',
                         INDEX idx_alerts_created (created_at),
+                        INDEX idx_alerts_project_created (project, created_at),
                         INDEX idx_alerts_rule (rule_id, id)
                     )
                     """
                 )
                 self._ensure_column(cursor, "alerts", "rule_id", "VARCHAR(32) NOT NULL DEFAULT ''")
+                self._ensure_index(cursor, "alerts", "idx_alerts_project_created", "project, created_at")
                 cursor.execute(
                     """
                     CREATE TABLE IF NOT EXISTS container_hits (
@@ -469,6 +471,12 @@ class Store:
         cursor.execute(f"SHOW COLUMNS FROM {table} LIKE %s", (column,))
         if cursor.fetchone() is None:
             cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    @staticmethod
+    def _ensure_index(cursor, table, name, columns):
+        cursor.execute(f"SHOW INDEX FROM {table} WHERE Key_name=%s", (name,))
+        if cursor.fetchone() is None:
+            cursor.execute(f"ALTER TABLE {table} ADD INDEX {name} ({columns})")
 
 
 
@@ -783,6 +791,83 @@ class Store:
                 )
                 return cursor.lastrowid
 
+    def postgres_config(self):
+        cfg = getattr(self, "pg_cfg", None) or {}
+        if not cfg.get("host") or not cfg.get("user") or not cfg.get("database"):
+            return None
+        return cfg
+
+    def pg_connect(self):
+        import psycopg
+        cfg = self.postgres_config()
+        return psycopg.connect(
+            host=cfg["host"],
+            port=int(cfg.get("port") or 5432),
+            user=cfg["user"],
+            password=cfg.get("password") or "",
+            dbname=cfg["database"],
+            connect_timeout=5,
+        )
+
+    def ensure_postgres_alerts(self):
+        if not self.postgres_config():
+            return
+        with self.pg_connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS alerts (
+                        id BIGSERIAL PRIMARY KEY,
+                        created_at TIMESTAMP NOT NULL,
+                        project VARCHAR(80) NOT NULL,
+                        keyword_text VARCHAR(80) NOT NULL,
+                        namespace_name VARCHAR(80),
+                        container_name VARCHAR(80),
+                        pod_name VARCHAR(160),
+                        log_time VARCHAR(40),
+                        message TEXT,
+                        delivered SMALLINT NOT NULL,
+                        error_text VARCHAR(300),
+                        body TEXT,
+                        rule_id VARCHAR(32) NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+            conn.commit()
+
+    def copy_alert_to_postgres(self, alert_id, alert):
+        if not alert_id or not self.postgres_config():
+            return
+        with self.pg_connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO alerts (
+                        created_at, project, keyword_text, namespace_name, container_name,
+                        pod_name, log_time, message, delivered, error_text, body, rule_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        alert["created_at"], alert["project"], alert["keyword"],
+                        alert.get("namespace"), alert.get("container"), alert.get("pod"),
+                        alert.get("log_time"), alert.get("message"),
+                        1 if alert["delivered"] else 0, alert.get("error") or None, alert["text"],
+                        alert.get("rule_id") or "",
+                    ),
+                )
+            conn.commit()
+
+    def update_alert_postgres(self, alert_id, delivered, error):
+        if not alert_id or not self.postgres_config():
+            return
+        with self.pg_connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE alerts SET delivered=%s, error_text=%s WHERE id=%s",
+                    (1 if delivered else 0, error, int(alert_id)),
+                )
+            conn.commit()
+
     def pending_retries(self):
         since = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
         with self.connect() as conn:
@@ -803,6 +888,10 @@ class Store:
         with self.connect() as conn:
             with conn.cursor() as cursor:
                 cursor.execute("UPDATE alerts SET delivered=1, error_text=NULL WHERE id=%s", (alert_id,))
+        try:
+            self.update_alert_postgres(alert_id, True, None)
+        except Exception as exc:
+            print("同步 PostgreSQL 发送状态失败:", exc, flush=True)
 
     def bump_retry(self, alert_id, error):
         with self.connect() as conn:
@@ -811,6 +900,10 @@ class Store:
                     "UPDATE alerts SET retry_count=retry_count+1, error_text=%s WHERE id=%s",
                     ((error or "")[:240], alert_id),
                 )
+        try:
+            self.update_alert_postgres(alert_id, False, (error or "")[:240])
+        except Exception as exc:
+            print("同步 PostgreSQL 失败状态失败:", exc, flush=True)
 
     def save_tail_cursor(self, rule_id, cursor_ms):
         self.save_scope_cursor(rule_id, "*", cursor_ms)
@@ -1048,6 +1141,11 @@ class Monitor:
     def __init__(self, config):
         self.config = config
         self.store = Store(config["mysql"])
+        self.store.pg_cfg = config.get("postgresql") or {}
+        try:
+            self.store.ensure_postgres_alerts()
+        except Exception as exc:
+            print("PostgreSQL 告警表未就绪:", exc, flush=True)
         self.lock = threading.Lock()
         self.rules = self.store.list_rules()
         self.workers = {}
@@ -1330,7 +1428,11 @@ class Monitor:
 
     def record(self, alert):
         alert["created_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        self.store.insert_alert(alert)
+        alert_id = self.store.insert_alert(alert)
+        try:
+            self.store.copy_alert_to_postgres(alert_id, alert)
+        except Exception as exc:
+            print("写入 PostgreSQL 失败:", exc, flush=True)
 
     def _normalize(self, payload, rule_id):
         name = str(payload.get("name", "")).strip()

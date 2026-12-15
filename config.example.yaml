@@ -16,3 +16,11 @@ server:
 auth:
   admin_user: admin
   admin_password: ""
+
+postgresql:
+  host: ""
+  port: "5432"
+  user: ""
+  password: ""
+  database: ""
+

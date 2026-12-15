@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS alerts (
   rule_id VARCHAR(32) NOT NULL DEFAULT '',
   PRIMARY KEY (id),
   KEY idx_alerts_created (created_at),
+  KEY idx_alerts_project_created (project, created_at),
   KEY idx_alerts_rule (rule_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
