@@ -3,7 +3,7 @@ import time
 import unittest
 
 import app
-from app import TailWorker, brief_log, build_query, format_log_time, mask_text, monitoring_state, scope_floor, shard_rules, should_alert_quiet, should_watch
+from app import TailWorker, brief_log, build_query, extract_duration, format_log_time, mask_text, monitoring_state, scope_floor, shard_rules, should_alert_quiet, should_watch, sql_should_write, sql_snippet
 
 
 class FakeStore:
@@ -194,6 +194,29 @@ class MonitorTests(unittest.TestCase):
         self.assertNotIn("h1/app", shards[1]["containers"])
         self.assertTrue(should_alert_quiet(0, 100))
         self.assertFalse(should_alert_quiet(90, 100, 30))
+
+    def test_duration_from_json_and_plain_text(self):
+        raw = '{"msg":"elapsedMs=2 sql=SELECT 1","durationMs":2}'
+        self.assertEqual(extract_duration(raw, "durationMs"), 2)
+        self.assertEqual(extract_duration("cost durationMs=15 rows=1", "durationMs"), 15)
+        self.assertEqual(extract_duration("elapsedMs: 7 sql=SELECT 1", "elapsedMs"), 7)
+        self.assertIsNone(extract_duration("no timing here sql=SELECT 1", "durationMs"))
+
+    def test_sql_write_conditions(self):
+        self.assertTrue(sql_should_write(None, "all", 0))
+        self.assertFalse(sql_should_write(None, "exists", 0))
+        self.assertFalse(sql_should_write(None, "threshold", 10))
+        self.assertTrue(sql_should_write(10, "threshold", 10))
+        self.assertFalse(sql_should_write(9, "threshold", 10))
+        self.assertEqual(sql_snippet("x sql=SELECT 1 LIMIT 1", ["sql="]), "SELECT 1 LIMIT 1")
+
+    def test_query_includes_sql_keywords_without_touching_alerts(self):
+        rule = {"namespace": "jzai", "containers": [], "keywords": ["ERROR"], "exclude_keywords": ["heartbeat"], "sql_collect": True, "sql_keywords": ["sql="]}
+        query = build_query(rule)
+        self.assertIn('i("sql=")', query)
+        self.assertIn("AND NOT", query)
+        rule["sql_collect"] = False
+        self.assertNotIn('i("sql=")', build_query(rule))
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,6 +98,11 @@
     .check input { width:auto; }
     .rule, .alert { border-top:1px solid var(--line); padding:12px 0; }
     .meta { color:var(--muted); font-size:13px; line-height:1.5; }
+    .sql-box { border:1px dashed #b7c9dc; background:#f6fafd; border-radius:12px; padding:12px 14px; margin-top:14px; }
+    .sql-box.hidden { display:none; }
+    .sql-box .grid3 { display:grid; grid-template-columns:1.2fr 1fr .8fr; gap:12px; }
+    .sql-box.off #sql-config { display:none; }
+    .sql-ok { color:#0f4c81; }
     #container-picker { position:relative; }
     #container-picker label.imported { color:#98a2b3; }
     #container-picker label.imported input { accent-color:#98a2b3; pointer-events:none; }
@@ -226,6 +231,19 @@
       <textarea id="keywords" placeholder="[ERROR]"></textarea>
       <label>排除词，命中后不告警</label>
       <textarea id="exclude-keywords" placeholder="心跳"></textarea>
+      <div class="sql-box off" id="sql-box">
+        <label class="check" style="margin-top:0"><input id="sql-collect" type="checkbox"> <b>SQL 采集</b>&nbsp;<span class="meta">命中的日志写入分析库，不发飞书告警，不影响关键字告警</span></label>
+        <div id="sql-config">
+          <label>采集关键字，多个用逗号或换行。命中任意一个即写库</label>
+          <textarea id="sql-keywords" placeholder="sql="></textarea>
+          <div class="grid3">
+            <div><label>耗时字段名</label><input id="sql-duration-field" value="durationMs" placeholder="durationMs"></div>
+            <div><label>写库条件</label><select id="sql-condition"><option value="all">全部写入</option><option value="threshold">耗时 ≥ 阈值才写入</option><option value="exists">能取到耗时才写入</option></select></div>
+            <div><label>阈值（毫秒）</label><input id="sql-threshold" type="number" min="0" value="0"></div>
+          </div>
+          <div class="meta" style="margin-top:8px">不限定日志格式，命中采集关键字即入库。耗时按字段名尽力提取（JSON 字段、durationMs=2 等写法均可），取不到时存空。采集范围跟随本项目命名空间 / 容器。</div>
+        </div>
+      </div>
       <label>Webhook 地址</label>
       <select id="webhook-id"><option value="">使用默认地址</option></select>
       <label>同一实例重复告警的间隔（秒）</label>
@@ -282,6 +300,10 @@
       <h2>系统配置</h2>
       <label>首页标题</label>
       <input id="setting-title" maxlength="40" placeholder="九州文化日志实时告警系统">
+      <label>SQL 明细保留天数</label>
+      <input id="setting-sql-days" type="number" min="1" max="90" value="7">
+      <label>SQL 采集队列上限（条）</label>
+      <input id="setting-sql-cap" type="number" min="500" value="5000">
       <div class="row"><button id="save-settings" type="button">保存</button></div>
       <p id="settings-error" class="bad"></p>
     </section>
@@ -577,13 +599,19 @@ async function loadSettings() {
   const data = await response.json();
   if (!response.ok) { $("settings-error").textContent = data.error || "读取失败"; return; }
   $("setting-title").value = data.system_title || "";
+  $("setting-sql-days").value = data.sql_retention_days || 7;
+  $("setting-sql-cap").value = data.sql_queue_cap || 5000;
 }
 $("save-settings").onclick = async () => {
   $("settings-error").textContent = "";
   const response = await fetch("/api/settings", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ system_title: $("setting-title").value.trim() })
+    body: JSON.stringify({
+      system_title: $("setting-title").value.trim(),
+      sql_retention_days: Number($("setting-sql-days").value || 7),
+      sql_queue_cap: Number($("setting-sql-cap").value || 5000)
+    })
   });
   const data = await response.json();
   if (!response.ok) { $("settings-error").textContent = data.error || "保存失败"; return; }
@@ -682,6 +710,12 @@ function fill(rule) {
   $("containers").value = rule ? (rule.containers || []).join("\n") : "";
   $("keywords").value = rule ? (rule.keywords || []).join("\n") : "";
   $("exclude-keywords").value = rule ? (rule.exclude_keywords || []).join("\n") : "";
+  $("sql-collect").checked = !!(rule && rule.sql_collect);
+  $("sql-keywords").value = rule && rule.sql_keywords ? rule.sql_keywords.join("\n") : "sql=";
+  $("sql-duration-field").value = rule && rule.sql_duration_field ? rule.sql_duration_field : "durationMs";
+  $("sql-condition").value = rule && rule.sql_condition ? rule.sql_condition : "all";
+  $("sql-threshold").value = rule && rule.sql_threshold_ms != null ? rule.sql_threshold_ms : 0;
+  syncSqlBox();
   $("cooldown").value = rule ? rule.cooldown_sec : 300;
   $("webhook-id").value = rule && rule.webhook_id ? rule.webhook_id : "";
   $("enabled").checked = rule ? !!rule.enabled : true;
@@ -755,7 +789,14 @@ function projectRow(rule) {
     ? "<button type=\"button\" class=\"linkish\" data-toggle-containers>" + containers.length + " 个容器</button><div class=\"container-names hidden\">" + escapeHtml(containers.join("、")) + "</div>"
     : "全部容器";
   const modeText = rule.deploy_mode === "host" ? "主机" : "Kubernetes";
-  const scope = escapeHtml(modeText) + " · " + escapeHtml(rule.source_name || "未选日志源") + "<br>" + escapeHtml(Array.isArray(rule.namespace) ? rule.namespace.join("、") : rule.namespace) + " / " + containerText;
+  let sqlLine = "";
+  if (rule.sql_collect) {
+    const st = rule.sql_state || {};
+    sqlLine = st.error
+      ? "<br><span class=\"state reconnecting\">SQL 采集：写入异常</span> <span class=\"meta\">告警不受影响</span>"
+      : "<br><span class=\"sql-ok\">SQL 采集：已开启 · 今日 " + (st.today || 0) + " 条</span>";
+  }
+  const scope = escapeHtml(modeText) + " · " + escapeHtml(rule.source_name || "未选日志源") + "<br>" + escapeHtml(Array.isArray(rule.namespace) ? rule.namespace.join("、") : rule.namespace) + " / " + containerText + sqlLine;
   const words = escapeHtml((rule.keywords || []).join("、"));
   const fault = state === "reconnecting" && runtime.last_error ? "<div class=\"meta\">" + escapeHtml(runtime.last_error) + "</div>" : "";
   return "<tr><td><strong>" + escapeHtml(rule.name) + "</strong></td><td><span class=\"state " + state + "\">" + (stateText[state] || state) + "</span>" + fault + "</td><td class=\"meta\">" + scope + "<br>关键字：" + words + "</td><td><div class=\"row\"><button class=\"ghost\" data-edit=\"" + rule.id + "\">修改</button><button class=\"ghost\" data-pause=\"" + rule.id + "\">" + pause + "</button>" + admin + "</div></td></tr>";
@@ -1005,7 +1046,12 @@ function applyDeployMode() {
   $("container-label").textContent = host ? "容器，多个用逗号或换行。留空表示整台主机" : "容器，多个用逗号或换行。留空表示整个命名空间";
   $("containers").placeholder = host ? "video_sr-worker-1" : "ai-pay-app";
   $("find-containers").textContent = host ? "从日志源检索主机和容器" : "从日志源检索容器";
+  $("sql-box").classList.toggle("hidden", host);
 }
+function syncSqlBox() {
+  $("sql-box").classList.toggle("off", !$("sql-collect").checked);
+}
+$("sql-collect").addEventListener("change", syncSqlBox);
 $("deploy-mode").addEventListener("change", applyDeployMode);
 ["namespace","containers","deploy-mode"].forEach(id => $(id).addEventListener("input", scopePreview));
 $("deploy-mode").addEventListener("change", scopePreview);
@@ -1081,6 +1127,11 @@ $("save").onclick = async () => {
     containers: lines($("containers").value),
     keywords: lines($("keywords").value),
     exclude_keywords: lines($("exclude-keywords").value),
+    sql_collect: $("sql-collect").checked,
+    sql_keywords: lines($("sql-keywords").value),
+    sql_duration_field: $("sql-duration-field").value.trim() || "durationMs",
+    sql_condition: $("sql-condition").value,
+    sql_threshold_ms: Number($("sql-threshold").value || 0),
     cooldown_sec: Number($("cooldown").value || 300),
     webhook_id: $("webhook-id").value,
     enabled: $("enabled").checked,

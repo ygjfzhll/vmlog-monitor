@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS rules (
   paused TINYINT NOT NULL DEFAULT 0,
   source_id VARCHAR(32) NOT NULL DEFAULT '',
   deploy_mode VARCHAR(20) NOT NULL DEFAULT 'kubernetes',
+  sql_collect TINYINT NOT NULL DEFAULT 0,
+  sql_keywords TEXT NULL,
+  sql_duration_field VARCHAR(40) NOT NULL DEFAULT 'durationMs',
+  sql_condition VARCHAR(20) NOT NULL DEFAULT 'all',
+  sql_threshold_ms INT NOT NULL DEFAULT 0,
   updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

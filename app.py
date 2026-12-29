@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import hashlib
 import json
+import queue
 import secrets
 import re
 import socket
@@ -267,6 +268,52 @@ def monitoring_state(exc, source_alive):
     return "running", ""
 
 
+def extract_duration(message, field):
+    field = str(field or "durationMs").strip()
+    text = str(message or "")
+    if not field or not text:
+        return None
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict) and field in obj:
+            value = obj[field]
+            if isinstance(value, bool):
+                return None
+            if isinstance(value, (int, float)):
+                return int(value)
+            if isinstance(value, str) and value.strip().isdigit():
+                return int(value.strip())
+    except (ValueError, TypeError):
+        pass
+    match = re.search(re.escape(field) + r"\"?\s*[=:]\s*\"?(\d+)", text)
+    return int(match.group(1)) if match else None
+
+
+def sql_should_write(duration, condition, threshold):
+    if condition == "threshold":
+        return duration is not None and duration >= int(threshold or 0)
+    if condition == "exists":
+        return duration is not None
+    return True
+
+
+def sql_snippet(message, keywords):
+    text = str(message or "")
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict) and isinstance(obj.get("msg"), str):
+            text = obj["msg"]
+    except (ValueError, TypeError):
+        pass
+    folded = text.lower()
+    for keyword in keywords or []:
+        needle = str(keyword).lower()
+        pos = folded.find(needle)
+        if pos >= 0:
+            return text[pos + len(needle):][:2000].strip()
+    return text[:2000]
+
+
 def build_query(rule):
     field = "host" if rule.get("deploy_mode") == "host" else "namespace"
     groups = container_groups(rule)
@@ -282,6 +329,9 @@ def build_query(rule):
     excludes = rule.get("exclude_keywords") or []
     if excludes:
         words = "(" + words + ") AND NOT (" + " OR ".join(keyword_clause(item) for item in excludes) + ")"
+    if rule.get("sql_collect") and rule.get("sql_keywords"):
+        sql_words = " OR ".join(keyword_clause(item) for item in rule["sql_keywords"])
+        words = "(" + words + ") OR (" + sql_words + ")"
     return selector + " (" + words + ") | fields _time,_stream_id,_msg,kubernetes.pod_name,container_name,namespace,host"
 
 
@@ -347,6 +397,11 @@ class Store:
                 self._ensure_column(cursor, "rules", "exclude_keywords", "TEXT NULL")
                 self._ensure_column(cursor, "rules", "tail_cursor_ms", "BIGINT NOT NULL DEFAULT 0")
                 self._ensure_column(cursor, "rules", "deploy_mode", "VARCHAR(20) NOT NULL DEFAULT 'kubernetes'")
+                self._ensure_column(cursor, "rules", "sql_collect", "TINYINT NOT NULL DEFAULT 0")
+                self._ensure_column(cursor, "rules", "sql_keywords", "TEXT NULL")
+                self._ensure_column(cursor, "rules", "sql_duration_field", "VARCHAR(40) NOT NULL DEFAULT 'durationMs'")
+                self._ensure_column(cursor, "rules", "sql_condition", "VARCHAR(20) NOT NULL DEFAULT 'all'")
+                self._ensure_column(cursor, "rules", "sql_threshold_ms", "INT NOT NULL DEFAULT 0")
                 cursor.execute(
                     """
                     CREATE TABLE IF NOT EXISTS tail_cursors (
@@ -712,7 +767,7 @@ class Store:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT id, name, namespace_name, containers, keywords, exclude_keywords, cooldown_sec, enabled, webhook, matched_count, paused, source_id, webhook_id, tail_cursor_ms, deploy_mode
+                    SELECT id, name, namespace_name, containers, keywords, exclude_keywords, cooldown_sec, enabled, webhook, matched_count, paused, source_id, webhook_id, tail_cursor_ms, deploy_mode, sql_collect, sql_keywords, sql_duration_field, sql_condition, sql_threshold_ms
                     FROM rules ORDER BY updated_at DESC, id DESC
                     """
                 )
@@ -738,8 +793,8 @@ class Store:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    INSERT INTO rules (id, name, namespace_name, containers, keywords, exclude_keywords, cooldown_sec, enabled, webhook, webhook_id, paused, source_id, deploy_mode)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO rules (id, name, namespace_name, containers, keywords, exclude_keywords, cooldown_sec, enabled, webhook, webhook_id, paused, source_id, deploy_mode, sql_collect, sql_keywords, sql_duration_field, sql_condition, sql_threshold_ms)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         name=VALUES(name), namespace_name=VALUES(namespace_name),
                         containers=VALUES(containers), keywords=VALUES(keywords),
@@ -749,7 +804,12 @@ class Store:
                         webhook_id=VALUES(webhook_id),
                         paused=VALUES(paused),
                         source_id=VALUES(source_id),
-                        deploy_mode=VALUES(deploy_mode)
+                        deploy_mode=VALUES(deploy_mode),
+                        sql_collect=VALUES(sql_collect),
+                        sql_keywords=VALUES(sql_keywords),
+                        sql_duration_field=VALUES(sql_duration_field),
+                        sql_condition=VALUES(sql_condition),
+                        sql_threshold_ms=VALUES(sql_threshold_ms)
                     """,
                     (
                         rule["id"], rule["name"], json.dumps(namespace_list(rule.get("namespace")), ensure_ascii=False),
@@ -762,6 +822,11 @@ class Store:
                         1 if rule.get("paused") else 0,
                         rule.get("source_id") or "",
                         rule.get("deploy_mode") or "kubernetes",
+                        1 if rule.get("sql_collect") else 0,
+                        json.dumps(rule.get("sql_keywords") or ["sql="], ensure_ascii=False),
+                        rule.get("sql_duration_field") or "durationMs",
+                        rule.get("sql_condition") or "all",
+                        int(rule.get("sql_threshold_ms") or 0),
                     ),
                 )
 
@@ -833,6 +898,25 @@ class Store:
                     )
                     """
                 )
+                comments = {
+                    "id": "告警编号",
+                    "created_at": "告警写入时间",
+                    "project": "项目名称",
+                    "keyword_text": "命中的关键字",
+                    "namespace_name": "命名空间或主机名",
+                    "container_name": "容器名称",
+                    "pod_name": "Pod 或实例名称",
+                    "log_time": "日志原始时间",
+                    "message": "完整日志",
+                    "delivered": "飞书是否发送成功，1 成功，0 失败",
+                    "error_text": "飞书发送失败原因",
+                    "body": "发给飞书的摘要",
+                    "rule_id": "项目编号",
+                }
+                for column, comment in comments.items():
+                    literal = "'" + comment.replace("'", "''") + "'"
+                    cursor.execute("COMMENT ON COLUMN alerts.%s IS %s" % (column, literal))
+                cursor.execute("COMMENT ON TABLE alerts IS '关键字命中后的告警记录'")
             conn.commit()
 
     def copy_alert_to_postgres(self, alert_id, alert):
@@ -904,6 +988,103 @@ class Store:
             self.update_alert_postgres(alert_id, False, (error or "")[:240])
         except Exception as exc:
             print("同步 PostgreSQL 失败状态失败:", exc, flush=True)
+
+    def ensure_sql_logs(self):
+        if not self.postgres_config():
+            return
+        with self.pg_connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sql_logs (
+                        id BIGSERIAL,
+                        log_time TIMESTAMPTZ NOT NULL,
+                        project_id VARCHAR(32) NOT NULL,
+                        project VARCHAR(80) NOT NULL,
+                        namespace VARCHAR(80) NOT NULL,
+                        service VARCHAR(120) NOT NULL,
+                        pod VARCHAR(160),
+                        duration_ms INTEGER,
+                        sql_text TEXT,
+                        message TEXT NOT NULL,
+                        trace_id VARCHAR(64),
+                        user_id VARCHAR(32),
+                        ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        PRIMARY KEY (id, log_time)
+                    ) PARTITION BY RANGE (log_time)
+                    """
+                )
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sql_logs_scope ON sql_logs (namespace, service, log_time)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sql_logs_slow ON sql_logs (log_time, duration_ms)")
+                comments = {
+                    "log_time": "日志时间",
+                    "project_id": "项目编号",
+                    "project": "项目名称",
+                    "namespace": "命名空间",
+                    "service": "服务名（容器名）",
+                    "pod": "Pod 名称",
+                    "duration_ms": "耗时毫秒，取不到为空",
+                    "sql_text": "命中关键字之后的语句片段",
+                    "message": "原始日志",
+                    "trace_id": "链路编号",
+                    "user_id": "用户编号",
+                    "ingested_at": "入库时间",
+                }
+                for column, comment in comments.items():
+                    literal = "'" + comment.replace("'", "''") + "'"
+                    cursor.execute("COMMENT ON COLUMN sql_logs.%s IS %s" % (column, literal))
+            conn.commit()
+
+    def insert_sql_rows(self, rows):
+        if not rows or not self.postgres_config():
+            return
+        days = sorted({row["log_time"].astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d") for row in rows})
+        with self.pg_connect() as conn:
+            with conn.cursor() as cursor:
+                for day in days:
+                    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+                    end = start + timedelta(days=1)
+                    cursor.execute(
+                        "CREATE TABLE IF NOT EXISTS sql_logs_%s PARTITION OF sql_logs FOR VALUES FROM ('%s') TO ('%s')"
+                        % (day, start.isoformat(), end.isoformat())
+                    )
+                cursor.executemany(
+                    """
+                    INSERT INTO sql_logs (log_time, project_id, project, namespace, service, pod,
+                                          duration_ms, sql_text, message, trace_id, user_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    [
+                        (
+                            row["log_time"], row["project_id"], row["project"], row["namespace"],
+                            row["service"], row["pod"], row["duration_ms"], row["sql_text"],
+                            row["message"], row["trace_id"], row["user_id"],
+                        )
+                        for row in rows
+                    ],
+                )
+            conn.commit()
+
+    def drop_sql_partitions(self, days):
+        if not self.postgres_config():
+            return
+        cutoff = (datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=max(1, int(days)))).strftime("%Y%m%d")
+        with self.pg_connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT c.relname FROM pg_inherits i
+                    JOIN pg_class c ON c.oid = i.inhrelid
+                    JOIN pg_class parent ON parent.oid = i.inhparent
+                    WHERE parent.relname = 'sql_logs'
+                    """
+                )
+                names = [row[0] for row in cursor.fetchall()]
+                for name in names:
+                    suffix = name.replace("sql_logs_", "")
+                    if len(suffix) == 8 and suffix.isdigit() and suffix < cutoff:
+                        cursor.execute("DROP TABLE IF EXISTS " + name)
+            conn.commit()
 
     def save_tail_cursor(self, rule_id, cursor_ms):
         self.save_scope_cursor(rule_id, "*", cursor_ms)
@@ -1134,7 +1315,80 @@ class Store:
             "source_id": row.get("source_id") or "",
             "webhook_id": row.get("webhook_id") or "",
             "deploy_mode": row.get("deploy_mode") or "kubernetes",
+            "sql_collect": bool(row.get("sql_collect")),
+            "sql_keywords": json.loads(row.get("sql_keywords") or '["sql="]'),
+            "sql_duration_field": row.get("sql_duration_field") or "durationMs",
+            "sql_condition": row.get("sql_condition") or "all",
+            "sql_threshold_ms": int(row.get("sql_threshold_ms") or 0),
         }
+
+
+class SqlCollector:
+    def __init__(self, monitor):
+        self.monitor = monitor
+        try:
+            cap = max(500, int(monitor.store.get_setting("sql_queue_cap", "5000")))
+        except Exception:
+            cap = 5000
+        self.queue = queue.Queue(maxsize=cap)
+        self.counts = {}
+        self.dropped = 0
+        self.last_error = ""
+        self.last_cleanup = 0
+
+    def submit(self, row):
+        try:
+            self.queue.put_nowait(row)
+        except queue.Full:
+            self.dropped += 1
+
+    def today_count(self, rule_id):
+        day = time.strftime("%Y-%m-%d")
+        item = self.counts.get(rule_id)
+        if not item or item[0] != day:
+            return 0
+        return item[1]
+
+    def _bump(self, rule_id, count):
+        day = time.strftime("%Y-%m-%d")
+        item = self.counts.get(rule_id)
+        if not item or item[0] != day:
+            self.counts[rule_id] = [day, 0]
+        self.counts[rule_id][1] += count
+
+    def run(self):
+        while True:
+            batch = []
+            try:
+                batch.append(self.queue.get(timeout=1))
+            except queue.Empty:
+                pass
+            while len(batch) < 200:
+                try:
+                    batch.append(self.queue.get_nowait())
+                except queue.Empty:
+                    break
+            if batch:
+                try:
+                    self.monitor.store.insert_sql_rows(batch)
+                    self.last_error = ""
+                    per_rule = {}
+                    for row in batch:
+                        per_rule[row["project_id"]] = per_rule.get(row["project_id"], 0) + 1
+                    for rule_id, count in per_rule.items():
+                        self._bump(rule_id, count)
+                except Exception as exc:
+                    self.last_error = str(exc)[:240]
+            if time.time() - self.last_cleanup > 3600:
+                self.last_cleanup = time.time()
+                try:
+                    days = int(self.monitor.store.get_setting("sql_retention_days", "7"))
+                except Exception:
+                    days = 7
+                try:
+                    self.monitor.store.drop_sql_partitions(days)
+                except Exception as exc:
+                    self.last_error = str(exc)[:240]
 
 
 class Monitor:
@@ -1146,6 +1400,11 @@ class Monitor:
             self.store.ensure_postgres_alerts()
         except Exception as exc:
             print("PostgreSQL 告警表未就绪:", exc, flush=True)
+        self.sql_collector = SqlCollector(self)
+        try:
+            self.store.ensure_sql_logs()
+        except Exception as exc:
+            print("PostgreSQL SQL 明细表未就绪:", exc, flush=True)
         self.lock = threading.Lock()
         self.rules = self.store.list_rules()
         self.workers = {}
@@ -1265,6 +1524,7 @@ class Monitor:
             if should_watch(rule):
                 self._start_worker(rule)
         threading.Thread(target=self._retry_failed_alerts, name="feishu-retry", daemon=True).start()
+        threading.Thread(target=self.sql_collector.run, name="sql-collector", daemon=True).start()
 
     def _retry_failed_alerts(self):
         while True:
@@ -1311,6 +1571,11 @@ class Monitor:
                 if item.get("source_id") and not item.get("source_name"):
                     self._attach_source(item)
                 item["runtime"] = workers.get(rule["id"]) or combine_worker_state(None)
+                item["sql_state"] = {
+                    "enabled": bool(rule.get("sql_collect")),
+                    "today": self.sql_collector.today_count(rule["id"]),
+                    "error": self.sql_collector.last_error if rule.get("sql_collect") else "",
+                }
                 rules.append(item)
         return {
             "rules": rules,
@@ -1449,6 +1714,14 @@ class Monitor:
             cooldown = int(payload.get("cooldown_sec", 300))
         except (TypeError, ValueError):
             cooldown = 300
+        sql_keywords = self._split(payload.get("sql_keywords", "")) or ["sql="]
+        sql_condition = str(payload.get("sql_condition") or "all").strip()
+        if sql_condition not in ("all", "threshold", "exists"):
+            sql_condition = "all"
+        try:
+            sql_threshold = int(payload.get("sql_threshold_ms", 0))
+        except (TypeError, ValueError):
+            sql_threshold = 0
         return {
             "id": rule_id or str(int(time.time() * 1000)),
             "name": name[:40],
@@ -1463,6 +1736,11 @@ class Monitor:
             "source_id": str(payload.get("source_id", "")).strip()[:32],
             "webhook_id": str(payload.get("webhook_id", "")).strip()[:32],
             "deploy_mode": mode,
+            "sql_collect": bool(payload.get("sql_collect")),
+            "sql_keywords": sql_keywords[:10],
+            "sql_duration_field": (str(payload.get("sql_duration_field") or "durationMs").strip() or "durationMs")[:40],
+            "sql_condition": sql_condition,
+            "sql_threshold_ms": min(max(sql_threshold, 0), 86400000),
         }
 
     @staticmethod
@@ -1740,6 +2018,11 @@ class TailWorker(threading.Thread):
         except json.JSONDecodeError:
             return
         message = mask_text(str(entry.get("_msg", ""))[:MSG_LIMIT])
+        if self.rule.get("sql_collect"):
+            try:
+                self._capture_sql(entry, message)
+            except Exception:
+                pass
         keyword = self._matched_keyword(message)
         if not keyword:
             return
@@ -1824,6 +2107,42 @@ class TailWorker(threading.Thread):
             self.pending_scopes.update(pending)
             self.cursor_dirty = True
             self._set(last_error=str(exc)[:240])
+
+    def _capture_sql(self, entry, message):
+        keywords = self.rule.get("sql_keywords") or ["sql="]
+        if not any(keyword_in_message(message, item) for item in keywords):
+            return
+        log_epoch = log_time_epoch(entry.get("_time"))
+        scope = scope_key(self.rule, entry)
+        floor = scope_floor(self.scope_cursors.get(scope), self.default_cursor, time.time(), self.backfill_sec)
+        if log_epoch is None or log_epoch <= floor:
+            return
+        duration = extract_duration(message, self.rule.get("sql_duration_field") or "durationMs")
+        if not sql_should_write(duration, self.rule.get("sql_condition") or "all", self.rule.get("sql_threshold_ms") or 0):
+            return
+        trace_id = ""
+        user_id = ""
+        try:
+            obj = json.loads(message)
+            if isinstance(obj, dict):
+                trace_id = str(obj.get("traceId") or "")[:64]
+                user_id = str(obj.get("userId") or "")[:32]
+        except (ValueError, TypeError):
+            pass
+        namespaces = namespace_list(self.rule.get("namespace"))
+        self.monitor.sql_collector.submit({
+            "log_time": datetime.fromtimestamp(log_epoch, ZoneInfo("UTC")),
+            "project_id": self.rule["id"],
+            "project": self.rule["name"],
+            "namespace": str(entry.get("namespace") or (namespaces[0] if namespaces else ""))[:80],
+            "service": str(entry.get("container_name") or "")[:120],
+            "pod": str(entry.get("kubernetes.pod_name") or "")[:160],
+            "duration_ms": duration,
+            "sql_text": sql_snippet(message, keywords),
+            "message": message,
+            "trace_id": trace_id,
+            "user_id": user_id,
+        })
 
     def _matched_keywords(self, message):
         for keyword in self.rule.get("exclude_keywords") or []:
@@ -1953,7 +2272,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(self.monitor.store.list_webhooks())
             return
         if path == "/api/settings":
-            self._send_json({"system_title": self.monitor.store.get_setting("system_title", DEFAULT_SYSTEM_TITLE)})
+            self._send_json({
+                "system_title": self.monitor.store.get_setting("system_title", DEFAULT_SYSTEM_TITLE),
+                "sql_retention_days": self.monitor.store.get_setting("sql_retention_days", "7"),
+                "sql_queue_cap": self.monitor.store.get_setting("sql_queue_cap", "5000"),
+            })
             return
         if path == "/api/users":
             if not user["is_admin"]:
@@ -2052,8 +2375,24 @@ class Handler(BaseHTTPRequestHandler):
                 if not title:
                     raise ValueError("系统标题不能为空")
                 self.monitor.store.set_setting("system_title", title[:40])
+                if "sql_retention_days" in payload:
+                    try:
+                        days = int(payload.get("sql_retention_days") or 7)
+                    except (TypeError, ValueError):
+                        days = 7
+                    self.monitor.store.set_setting("sql_retention_days", str(min(max(days, 1), 90)))
+                if "sql_queue_cap" in payload:
+                    try:
+                        cap = int(payload.get("sql_queue_cap") or 5000)
+                    except (TypeError, ValueError):
+                        cap = 5000
+                    self.monitor.store.set_setting("sql_queue_cap", str(min(max(cap, 500), 100000)))
                 self.monitor.store.audit(user["display_name"], "修改系统配置", "", title[:40])
-                self._send_json({"system_title": title[:40]})
+                self._send_json({
+                    "system_title": title[:40],
+                    "sql_retention_days": self.monitor.store.get_setting("sql_retention_days", "7"),
+                    "sql_queue_cap": self.monitor.store.get_setting("sql_queue_cap", "5000"),
+                })
                 return
             if path == "/api/users":
                 if not user["is_admin"]:
