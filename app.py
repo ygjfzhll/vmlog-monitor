@@ -1005,6 +1005,7 @@ class Store:
                         service VARCHAR(120) NOT NULL,
                         pod VARCHAR(160),
                         duration_ms INTEGER,
+                        keyword_text VARCHAR(80),
                         sql_text TEXT,
                         message TEXT NOT NULL,
                         trace_id VARCHAR(64),
@@ -1014,6 +1015,7 @@ class Store:
                     ) PARTITION BY RANGE (log_time)
                     """
                 )
+                cursor.execute("ALTER TABLE sql_logs ADD COLUMN IF NOT EXISTS keyword_text VARCHAR(80)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_sql_logs_scope ON sql_logs (namespace, service, log_time)")
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_sql_logs_slow ON sql_logs (log_time, duration_ms)")
                 comments = {
@@ -1024,6 +1026,7 @@ class Store:
                     "service": "服务名（容器名）",
                     "pod": "Pod 名称",
                     "duration_ms": "耗时毫秒，取不到为空",
+                    "keyword_text": "命中的采集关键字",
                     "sql_text": "命中关键字之后的语句片段",
                     "message": "原始日志",
                     "trace_id": "链路编号",
@@ -1051,13 +1054,13 @@ class Store:
                 cursor.executemany(
                     """
                     INSERT INTO sql_logs (log_time, project_id, project, namespace, service, pod,
-                                          duration_ms, sql_text, message, trace_id, user_id)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                          duration_ms, keyword_text, sql_text, message, trace_id, user_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     [
                         (
                             row["log_time"], row["project_id"], row["project"], row["namespace"],
-                            row["service"], row["pod"], row["duration_ms"], row["sql_text"],
+                            row["service"], row["pod"], row["duration_ms"], row.get("keyword_text") or "", row["sql_text"],
                             row["message"], row["trace_id"], row["user_id"],
                         )
                         for row in rows
@@ -2110,7 +2113,8 @@ class TailWorker(threading.Thread):
 
     def _capture_sql(self, entry, message):
         keywords = self.rule.get("sql_keywords") or ["sql="]
-        if not any(keyword_in_message(message, item) for item in keywords):
+        matched = next((item for item in keywords if keyword_in_message(message, item)), "")
+        if not matched:
             return
         log_epoch = log_time_epoch(entry.get("_time"))
         scope = scope_key(self.rule, entry)
@@ -2138,6 +2142,7 @@ class TailWorker(threading.Thread):
             "service": str(entry.get("container_name") or "")[:120],
             "pod": str(entry.get("kubernetes.pod_name") or "")[:160],
             "duration_ms": duration,
+            "keyword_text": matched[:80],
             "sql_text": sql_snippet(message, keywords),
             "message": message,
             "trace_id": trace_id,

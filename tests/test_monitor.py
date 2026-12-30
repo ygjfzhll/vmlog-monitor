@@ -218,5 +218,17 @@ class MonitorTests(unittest.TestCase):
         rule["sql_collect"] = False
         self.assertNotIn('i("sql=")', build_query(rule))
 
+    def test_sql_capture_records_matched_keyword(self):
+        item, monitor = worker()
+        captured = []
+        monitor.sql_collector = type("C", (), {"submit": lambda self, row: captured.append(row)})()
+        item.rule.update({"sql_collect": True, "sql_keywords": ["INSERT INTO", "sql="], "sql_duration_field": "durationMs", "sql_condition": "all", "sql_threshold_ms": 0})
+        item.default_cursor = 1
+        item.scope_cursors = {}
+        item._handle_line(line('{"msg":"sql=SELECT 1","durationMs":2}'))
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["keyword_text"], "sql=")
+        self.assertEqual(captured[0]["duration_ms"], 2)
+
 if __name__ == "__main__":
     unittest.main()
